@@ -1,6 +1,6 @@
 defmodule SymphonyElixir.Orchestrator do
   @moduledoc """
-  Polls Linear and dispatches repository copies to Codex-backed workers.
+  Polls the issue tracker and dispatches repository copies to Codex-backed workers.
   """
 
   use GenServer
@@ -8,7 +8,7 @@ defmodule SymphonyElixir.Orchestrator do
   import Bitwise, only: [<<<: 2]
 
   alias SymphonyElixir.{AgentRunner, Config, StatusDashboard, Tracker, Workspace}
-  alias SymphonyElixir.Linear.Issue
+  alias SymphonyElixir.Tracker.Issue
 
   @continuation_retry_delay_ms 1_000
   @failure_retry_base_ms 10_000
@@ -38,7 +38,8 @@ defmodule SymphonyElixir.Orchestrator do
       claimed: MapSet.new(),
       retry_attempts: %{},
       codex_totals: nil,
-      codex_rate_limits: nil
+      codex_rate_limits: nil,
+      session_logs: %{}
     ]
   end
 
@@ -127,6 +128,7 @@ defmodule SymphonyElixir.Orchestrator do
       issue_id ->
         {running_entry, state} = pop_running_entry(state, issue_id)
         state = record_session_completion_totals(state, running_entry)
+        state = persist_session_log(state, issue_id, running_entry)
         session_id = running_entry_session_id(running_entry)
 
         state =
@@ -229,14 +231,6 @@ defmodule SymphonyElixir.Orchestrator do
          true <- available_slots(state) > 0 do
       choose_issues(issues, state)
     else
-      {:error, :missing_linear_api_token} ->
-        Logger.error("Linear API token missing in WORKFLOW.md")
-        state
-
-      {:error, :missing_linear_project_slug} ->
-        Logger.error("Linear project slug missing in WORKFLOW.md")
-        state
-
       {:error, :missing_tracker_kind} ->
         Logger.error("Tracker kind missing in WORKFLOW.md")
 
@@ -264,7 +258,7 @@ defmodule SymphonyElixir.Orchestrator do
         state
 
       {:error, reason} ->
-        Logger.error("Failed to fetch from Linear: #{inspect(reason)}")
+        Logger.error("Failed to fetch issues from tracker: #{inspect(reason)}")
         state
 
       false ->
@@ -352,7 +346,7 @@ defmodule SymphonyElixir.Orchestrator do
         terminate_running_issue(state, issue.id, true)
 
       !issue_routable_to_worker?(issue) ->
-        Logger.info("Issue no longer routed to this worker: #{issue_context(issue)} assignee=#{inspect(issue.assignee_id)}; stopping active agent")
+        Logger.info("Issue no longer routed to this worker: #{issue_context(issue)}; stopping active agent")
 
         terminate_running_issue(state, issue.id, false)
 
@@ -419,6 +413,7 @@ defmodule SymphonyElixir.Orchestrator do
 
       %{pid: pid, ref: ref, identifier: identifier} = running_entry ->
         state = record_session_completion_totals(state, running_entry)
+        state = persist_session_log(state, issue_id, running_entry)
         worker_host = Map.get(running_entry, :worker_host)
 
         if cleanup_workspace do
@@ -534,15 +529,12 @@ defmodule SymphonyElixir.Orchestrator do
   defp sort_issues_for_dispatch(issues) when is_list(issues) do
     Enum.sort_by(issues, fn
       %Issue{} = issue ->
-        {priority_rank(issue.priority), issue_created_at_sort_key(issue), issue.identifier || issue.id || ""}
+        {issue_created_at_sort_key(issue), issue.identifier || issue.id || ""}
 
       _ ->
-        {priority_rank(nil), issue_created_at_sort_key(nil), ""}
+        {issue_created_at_sort_key(nil), ""}
     end)
   end
-
-  defp priority_rank(priority) when is_integer(priority) and priority in 1..4, do: priority
-  defp priority_rank(_priority), do: 5
 
   defp issue_created_at_sort_key(%Issue{created_at: %DateTime{} = created_at}) do
     DateTime.to_unix(created_at, :microsecond)
@@ -711,6 +703,8 @@ defmodule SymphonyElixir.Orchestrator do
             last_codex_message: nil,
             last_codex_timestamp: nil,
             last_codex_event: nil,
+            codex_message_log: [],
+            codex_agent_message_buffer: nil,
             codex_app_server_pid: nil,
             codex_input_tokens: 0,
             codex_output_tokens: 0,
@@ -1122,6 +1116,8 @@ defmodule SymphonyElixir.Orchestrator do
           last_codex_timestamp: metadata.last_codex_timestamp,
           last_codex_message: metadata.last_codex_message,
           last_codex_event: metadata.last_codex_event,
+          codex_message_log: Map.get(metadata, :codex_message_log, []),
+          codex_agent_message_buffer: Map.get(metadata, :codex_agent_message_buffer),
           runtime_seconds: running_seconds(metadata.started_at, now)
         }
       end)
@@ -1140,12 +1136,27 @@ defmodule SymphonyElixir.Orchestrator do
         }
       end)
 
+    running_issue_ids = MapSet.new(Enum.map(running, & &1.issue_id))
+
+    preserved_logs =
+      state.session_logs
+      |> Enum.reject(fn {issue_id, _} -> MapSet.member?(running_issue_ids, issue_id) end)
+      |> Enum.map(fn {issue_id, entry} ->
+        %{
+          issue_id: issue_id,
+          identifier: entry.identifier,
+          log: entry.log,
+          saved_at: entry.saved_at
+        }
+      end)
+
     {:reply,
      %{
        running: running,
        retrying: retrying,
        codex_totals: state.codex_totals,
        rate_limits: Map.get(state, :codex_rate_limits),
+       session_logs: preserved_logs,
        polling: %{
          checking?: state.poll_check_in_progress == true,
          next_poll_in_ms: next_poll_in_ms(state.next_poll_due_at_ms, now_ms),
@@ -1179,11 +1190,18 @@ defmodule SymphonyElixir.Orchestrator do
     last_reported_output = Map.get(running_entry, :codex_last_reported_output_tokens, 0)
     last_reported_total = Map.get(running_entry, :codex_last_reported_total_tokens, 0)
     turn_count = Map.get(running_entry, :turn_count, 0)
+    new_message = summarize_codex_update(update)
+    current_log = Map.get(running_entry, :codex_message_log, [])
+    current_buffer = Map.get(running_entry, :codex_agent_message_buffer)
+
+    {updated_log, new_buffer} = update_message_log(update, new_message, current_log, current_buffer)
 
     {
       Map.merge(running_entry, %{
         last_codex_timestamp: timestamp,
-        last_codex_message: summarize_codex_update(update),
+        last_codex_message: new_message,
+        codex_message_log: updated_log,
+        codex_agent_message_buffer: new_buffer,
         session_id: session_id_for_update(running_entry.session_id, update),
         last_codex_event: event,
         codex_app_server_pid: codex_app_server_pid_for_update(codex_app_server_pid, update),
@@ -1242,6 +1260,128 @@ defmodule SymphonyElixir.Orchestrator do
       timestamp: update[:timestamp]
     }
   end
+
+  defp streaming_codex_update?(%{event: :notification, payload: %{"method" => method}})
+       when is_binary(method) do
+    String.ends_with?(method, "Delta") or
+      String.ends_with?(method, "delta") or
+      method in ["item/reasoning/summaryPartAdded"]
+  end
+
+  defp streaming_codex_update?(_), do: false
+
+  defp agent_message_streaming_update?(%{event: :notification, payload: %{"method" => method}})
+       when is_binary(method) do
+    method in [
+      "item/agentMessage/delta",
+      "item/agentMessage/contentDelta"
+    ]
+  end
+
+  defp agent_message_streaming_update?(%{event: :notification, payload: %{"method" => <<"codex/event/", suffix::binary>>}}) do
+    suffix in ["agent_message_delta", "agent_message_content_delta"]
+  end
+
+  defp agent_message_streaming_update?(_), do: false
+
+  defp update_message_log(update, new_message, current_log, current_buffer) do
+    cond do
+      agent_message_streaming_update?(update) ->
+        delta = extract_agent_message_delta(update)
+        accumulated = (current_buffer || "") <> (delta || "")
+        {current_log, accumulated}
+
+      streaming_codex_update?(update) ->
+        log_with_flush = flush_agent_message_buffer(current_log, current_buffer, update[:timestamp])
+        {log_with_flush, nil}
+
+      true ->
+        log_with_flush = flush_agent_message_buffer(current_log, current_buffer, update[:timestamp])
+        {Enum.take([new_message | log_with_flush], 30), nil}
+    end
+  end
+
+  @max_session_logs 50
+
+  defp persist_session_log(%State{session_logs: session_logs} = state, issue_id, running_entry)
+       when is_binary(issue_id) and is_map(running_entry) do
+    log = Map.get(running_entry, :codex_message_log, [])
+    buffer = Map.get(running_entry, :codex_agent_message_buffer)
+
+    flushed_log =
+      case buffer do
+        text when is_binary(text) and text != "" ->
+          entry = %{event: :agent_message, message: %{text: String.trim(text)}, timestamp: DateTime.utc_now()}
+          Enum.take([entry | log], 30)
+
+        _ ->
+          log
+      end
+
+    if flushed_log == [] do
+      state
+    else
+      entry = %{
+        identifier: Map.get(running_entry, :identifier, issue_id),
+        log: flushed_log,
+        saved_at: DateTime.utc_now()
+      }
+
+      updated_logs =
+        session_logs
+        |> Map.put(issue_id, entry)
+        |> cap_session_logs(@max_session_logs)
+
+      %{state | session_logs: updated_logs}
+    end
+  end
+
+  defp persist_session_log(state, _issue_id, _running_entry), do: state
+
+  defp cap_session_logs(logs, max) when map_size(logs) > max do
+    logs
+    |> Enum.sort_by(fn {_id, entry} -> entry.saved_at end, {:asc, DateTime})
+    |> Enum.drop(map_size(logs) - max)
+    |> Map.new()
+  end
+
+  defp cap_session_logs(logs, _max), do: logs
+
+  defp flush_agent_message_buffer(log, buffer, timestamp) when is_binary(buffer) and buffer != "" do
+    trimmed = String.trim(buffer)
+
+    if trimmed == "" do
+      log
+    else
+      agent_entry = %{
+        event: :agent_message,
+        message: %{text: trimmed},
+        timestamp: timestamp
+      }
+
+      Enum.take([agent_entry | log], 30)
+    end
+  end
+
+  defp flush_agent_message_buffer(log, _buffer, _timestamp), do: log
+
+  defp extract_agent_message_delta(%{payload: payload}) when is_map(payload) do
+    delta_paths = [
+      ["params", "delta"],
+      ["params", "msg", "delta"],
+      ["params", "msg", "payload", "delta"],
+      ["params", "content"]
+    ]
+
+    Enum.find_value(delta_paths, fn path ->
+      case get_in(payload, path) do
+        v when is_binary(v) -> v
+        _ -> nil
+      end
+    end)
+  end
+
+  defp extract_agent_message_delta(_), do: nil
 
   defp schedule_tick(%State{} = state, delay_ms) when is_integer(delay_ms) and delay_ms >= 0 do
     if is_reference(state.tick_timer_ref) do

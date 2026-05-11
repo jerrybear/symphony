@@ -206,6 +206,33 @@ defmodule SymphonyElixirWeb.DashboardLive do
           <% end %>
         </section>
 
+        <%= for entry <- @payload.running, entry.message_log != [] or not is_nil(entry.live_agent_message) do %>
+          <section class="section-card">
+            <div class="section-header">
+              <div>
+                <h2 class="section-title">Agent messages · <span class="mono"><%= entry.issue_identifier %></span></h2>
+                <p class="section-copy">Latest activity from the running Codex session (newest first).</p>
+              </div>
+            </div>
+            <div class="message-log">
+              <%= if entry.live_agent_message do %>
+                <div class="message-log-row message-log-row-live">
+                  <span class="message-log-ts mono">live</span>
+                  <span class="message-log-event">agent_message</span>
+                  <span class="message-log-text"><%= entry.live_agent_message %></span>
+                </div>
+              <% end %>
+              <%= for item <- entry.message_log do %>
+                <div class="message-log-row">
+                  <span class="message-log-ts mono"><%= item.timestamp || "—" %></span>
+                  <span class="message-log-event"><%= item.event || "—" %></span>
+                  <span class="message-log-text"><%= item.message || "—" %></span>
+                </div>
+              <% end %>
+            </div>
+          </section>
+        <% end %>
+
         <section class="section-card">
           <div class="section-header">
             <div>
@@ -244,6 +271,34 @@ defmodule SymphonyElixirWeb.DashboardLive do
             </div>
           <% end %>
         </section>
+
+        <%= if @payload.session_logs != [] do %>
+          <section class="section-card">
+            <div class="section-header">
+              <div>
+                <h2 class="section-title">Session logs</h2>
+                <p class="section-copy">Message history from completed or interrupted agent sessions this runtime.</p>
+              </div>
+            </div>
+            <%= for entry <- @payload.session_logs do %>
+              <div class="session-log-block">
+                <div class="session-log-header">
+                  <span class="issue-id"><%= entry.identifier %></span>
+                  <span class="muted" style="font-size:0.78rem;">saved at <%= entry.saved_at || "—" %></span>
+                </div>
+                <div class="message-log">
+                  <%= for item <- entry.message_log do %>
+                    <div class="message-log-row">
+                      <span class="message-log-ts mono"><%= item.timestamp || "—" %></span>
+                      <span class="message-log-event"><%= item.event || "—" %></span>
+                      <span class="message-log-text"><%= item.message || "—" %></span>
+                    </div>
+                  <% end %>
+                </div>
+              </div>
+            <% end %>
+          </section>
+        <% end %>
       <% end %>
     </section>
     """

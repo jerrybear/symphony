@@ -1,6 +1,6 @@
-defmodule SymphonyElixir.Linear.Issue do
+defmodule SymphonyElixir.Tracker.Issue do
   @moduledoc """
-  Normalized Linear issue representation used by the orchestrator.
+  Normalized issue representation used by the orchestrator.
   """
 
   defstruct [
@@ -8,11 +8,8 @@ defmodule SymphonyElixir.Linear.Issue do
     :identifier,
     :title,
     :description,
-    :priority,
     :state,
-    :branch_name,
     :url,
-    :assignee_id,
     blocked_by: [],
     labels: [],
     assigned_to_worker: true,
@@ -25,11 +22,8 @@ defmodule SymphonyElixir.Linear.Issue do
           identifier: String.t() | nil,
           title: String.t() | nil,
           description: String.t() | nil,
-          priority: integer() | nil,
           state: String.t() | nil,
-          branch_name: String.t() | nil,
           url: String.t() | nil,
-          assignee_id: String.t() | nil,
           labels: [String.t()],
           assigned_to_worker: boolean(),
           created_at: DateTime.t() | nil,

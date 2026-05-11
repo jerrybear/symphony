@@ -46,12 +46,12 @@ defmodule SymphonyElixir.Config.Schema do
 
     embedded_schema do
       field(:kind, :string)
-      field(:endpoint, :string, default: "https://api.linear.app/graphql")
+      field(:endpoint, :string)
       field(:api_key, :string)
-      field(:project_slug, :string)
-      field(:assignee, :string)
       field(:active_states, {:array, :string}, default: ["Todo", "In Progress"])
-      field(:terminal_states, {:array, :string}, default: ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"])
+      field(:terminal_states, {:array, :string}, default: ["Done", "Closed"])
+      field(:repo, :string)
+      field(:project_number, :integer)
     end
 
     @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
@@ -59,7 +59,7 @@ defmodule SymphonyElixir.Config.Schema do
       schema
       |> cast(
         attrs,
-        [:kind, :endpoint, :api_key, :project_slug, :assignee, :active_states, :terminal_states],
+        [:kind, :endpoint, :api_key, :active_states, :terminal_states, :repo, :project_number],
         empty_values: []
       )
     end
@@ -308,7 +308,7 @@ defmodule SymphonyElixir.Config.Schema do
   def resolve_runtime_turn_sandbox_policy(settings, workspace \\ nil, opts \\ []) do
     case settings.codex.turn_sandbox_policy do
       %{} = policy ->
-        {:ok, policy}
+        inject_writable_roots(policy, workspace, settings, opts)
 
       _ ->
         workspace
@@ -368,8 +368,8 @@ defmodule SymphonyElixir.Config.Schema do
   defp finalize_settings(settings) do
     tracker = %{
       settings.tracker
-      | api_key: resolve_secret_setting(settings.tracker.api_key, System.get_env("LINEAR_API_KEY")),
-        assignee: resolve_secret_setting(settings.tracker.assignee, System.get_env("LINEAR_ASSIGNEE"))
+      | api_key: resolve_tracker_api_key(settings.tracker),
+        endpoint: resolve_tracker_endpoint(settings.tracker)
     }
 
     workspace = %{
@@ -412,6 +412,14 @@ defmodule SymphonyElixir.Config.Schema do
 
   defp drop_nil_values(value) when is_list(value), do: Enum.map(value, &drop_nil_values/1)
   defp drop_nil_values(value), do: value
+
+  defp resolve_tracker_api_key(tracker) do
+    resolve_secret_setting(tracker.api_key, System.get_env("GITHUB_TOKEN"))
+  end
+
+  defp resolve_tracker_endpoint(%{endpoint: nil}), do: "https://api.github.com/graphql"
+  defp resolve_tracker_endpoint(%{endpoint: ""}), do: "https://api.github.com/graphql"
+  defp resolve_tracker_endpoint(%{endpoint: endpoint}), do: endpoint
 
   defp resolve_secret_setting(nil, fallback), do: normalize_secret_value(fallback)
 
@@ -478,6 +486,26 @@ defmodule SymphonyElixir.Config.Schema do
   end
 
   defp normalize_secret_value(_value), do: nil
+
+  defp inject_writable_roots(policy, workspace, settings, opts) do
+    has_writable_roots =
+      Map.has_key?(policy, "writableRoots") or Map.has_key?(policy, :writableRoots)
+
+    if has_writable_roots do
+      {:ok, policy}
+    else
+      workspace_root = default_workspace_root(workspace, settings.workspace.root)
+
+      case default_runtime_turn_sandbox_policy(workspace_root, opts) do
+        {:ok, default_policy} ->
+          writable_roots = Map.get(default_policy, "writableRoots", [])
+          {:ok, Map.put(policy, "writableRoots", writable_roots)}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end
+  end
 
   defp default_turn_sandbox_policy(workspace) do
     %{

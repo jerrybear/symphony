@@ -19,6 +19,7 @@ defmodule SymphonyElixirWeb.Presenter do
           },
           running: Enum.map(snapshot.running, &running_entry_payload/1),
           retrying: Enum.map(snapshot.retrying, &retry_entry_payload/1),
+          session_logs: Enum.map(Map.get(snapshot, :session_logs, []), &session_log_payload/1),
           codex_totals: snapshot.codex_totals,
           rate_limits: snapshot.rate_limits
         }
@@ -106,6 +107,8 @@ defmodule SymphonyElixirWeb.Presenter do
       turn_count: Map.get(entry, :turn_count, 0),
       last_event: entry.last_codex_event,
       last_message: summarize_message(entry.last_codex_message),
+      message_log: format_message_log(Map.get(entry, :codex_message_log, [])),
+      live_agent_message: Map.get(entry, :codex_agent_message_buffer),
       started_at: iso8601(entry.started_at),
       last_event_at: iso8601(entry.last_codex_timestamp),
       tokens: %{
@@ -177,6 +180,33 @@ defmodule SymphonyElixirWeb.Presenter do
     ]
     |> Enum.reject(&is_nil(&1.at))
   end
+
+  defp session_log_payload(entry) do
+    %{
+      issue_id: entry.issue_id,
+      identifier: entry.identifier,
+      saved_at: iso8601(entry.saved_at),
+      message_log: format_message_log(entry.log)
+    }
+  end
+
+  defp format_message_log(log) when is_list(log) do
+    Enum.map(log, fn msg ->
+      %{
+        event: msg[:event],
+        message: format_log_entry_message(msg),
+        timestamp: iso8601(msg[:timestamp])
+      }
+    end)
+  end
+
+  defp format_message_log(_), do: []
+
+  defp format_log_entry_message(%{event: :agent_message, message: %{text: text}})
+       when is_binary(text),
+       do: text
+
+  defp format_log_entry_message(msg), do: summarize_message(msg)
 
   defp summarize_message(nil), do: nil
   defp summarize_message(message), do: StatusDashboard.humanize_codex_message(message)

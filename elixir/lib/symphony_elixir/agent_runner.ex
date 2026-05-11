@@ -1,11 +1,11 @@
 defmodule SymphonyElixir.AgentRunner do
   @moduledoc """
-  Executes a single Linear issue in its workspace with Codex.
+  Executes a single tracker issue in its workspace with Codex.
   """
 
   require Logger
   alias SymphonyElixir.Codex.AppServer
-  alias SymphonyElixir.{Config, Linear.Issue, PromptBuilder, Tracker, Workspace}
+  alias SymphonyElixir.{Config, Tracker.Issue, PromptBuilder, Tracker, Workspace}
 
   @type worker_host :: String.t() | nil
 
@@ -32,6 +32,7 @@ defmodule SymphonyElixir.AgentRunner do
     case Workspace.create_for_issue(issue, worker_host) do
       {:ok, workspace} ->
         send_worker_runtime_info(codex_update_recipient, issue, worker_host, workspace)
+        maybe_auto_transition_to_in_progress(issue)
 
         try do
           with :ok <- Workspace.run_before_run_hook(workspace, issue, worker_host) do
@@ -136,7 +137,7 @@ defmodule SymphonyElixir.AgentRunner do
     """
     Continuation guidance:
 
-    - The previous Codex turn completed normally, but the Linear issue is still in an active state.
+    - The previous Codex turn completed normally, but the tracker issue is still in an active state.
     - This is continuation turn ##{turn_number} of #{max_turns} for the current agent run.
     - Resume from the current workspace and workpad state instead of restarting from scratch.
     - The original task instructions and prior turn context are already present in this thread, so do not restate them before acting.
@@ -196,6 +197,28 @@ defmodule SymphonyElixir.AgentRunner do
     |> String.trim()
     |> String.downcase()
   end
+
+  defp maybe_auto_transition_to_in_progress(%Issue{id: issue_id, state: state} = issue)
+       when is_binary(issue_id) and is_binary(state) do
+    case Config.settings!().tracker.active_states do
+      [todo_state, in_progress_state | _]
+      when is_binary(todo_state) and is_binary(in_progress_state) ->
+        if normalize_issue_state(state) == normalize_issue_state(todo_state) do
+          case Tracker.update_issue_state(issue_id, in_progress_state) do
+            :ok ->
+              Logger.info("Auto-transitioned #{issue_context(issue)} from #{todo_state} to #{in_progress_state}")
+
+            {:error, reason} ->
+              Logger.warning("Failed to auto-transition #{issue_context(issue)} to #{in_progress_state}: #{inspect(reason)}")
+          end
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp maybe_auto_transition_to_in_progress(_issue), do: :ok
 
   defp issue_context(%Issue{id: issue_id, identifier: identifier}) do
     "issue_id=#{issue_id} issue_identifier=#{identifier}"

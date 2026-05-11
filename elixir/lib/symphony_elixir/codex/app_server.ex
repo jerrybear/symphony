@@ -669,6 +669,28 @@ defmodule SymphonyElixir.Codex.AppServer do
   end
 
   defp maybe_handle_approval_request(
+         port,
+         "mcpServer/elicitation/request",
+         %{"id" => id} = payload,
+         payload_string,
+         on_message,
+         metadata,
+         _tool_executor,
+         _auto_approve_requests
+       ) do
+    send_message(port, %{"id" => id, "result" => %{"action" => "cancel"}})
+
+    emit_message(
+      on_message,
+      :approval_auto_approved,
+      %{payload: payload, raw: payload_string, decision: "cancel"},
+      metadata
+    )
+
+    :approved
+  end
+
+  defp maybe_handle_approval_request(
          _port,
          _method,
          _payload,

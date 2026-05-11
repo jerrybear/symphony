@@ -5,9 +5,9 @@ defmodule SymphonyElixir.Tracker do
 
   alias SymphonyElixir.Config
 
-  @callback fetch_candidate_issues() :: {:ok, [term()]} | {:error, term()}
-  @callback fetch_issues_by_states([String.t()]) :: {:ok, [term()]} | {:error, term()}
-  @callback fetch_issue_states_by_ids([String.t()]) :: {:ok, [term()]} | {:error, term()}
+  @callback fetch_candidate_issues() :: {:ok, [SymphonyElixir.Tracker.Issue.t()]} | {:error, term()}
+  @callback fetch_issues_by_states([String.t()]) :: {:ok, [SymphonyElixir.Tracker.Issue.t()]} | {:error, term()}
+  @callback fetch_issue_states_by_ids([String.t()]) :: {:ok, [SymphonyElixir.Tracker.Issue.t()]} | {:error, term()}
   @callback create_comment(String.t(), String.t()) :: :ok | {:error, term()}
   @callback update_issue_state(String.t(), String.t()) :: :ok | {:error, term()}
 
@@ -40,7 +40,7 @@ defmodule SymphonyElixir.Tracker do
   def adapter do
     case Config.settings!().tracker.kind do
       "memory" -> SymphonyElixir.Tracker.Memory
-      _ -> SymphonyElixir.Linear.Adapter
+      _ -> SymphonyElixir.GitHub.Adapter
     end
   end
 end
